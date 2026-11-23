@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
@@ -43,6 +43,52 @@ interface CreateTrackingLinkModalProps {
 type DestinationType = 'event' | 'product' | 'custom';
 type PipelineType = 'tracking' | 'affiliate' | 'collab' | 'consignment';
 
+const MAX_AFFILIATE_LINKS = 10;
+
+function clampLinkCount(raw: string): number {
+  const parsed = parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return 1;
+  return Math.min(MAX_AFFILIATE_LINKS, Math.max(1, parsed));
+}
+
+function toSlugFragment(text: string): string {
+  const slugified = text
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slugified || 'link';
+}
+
+function isUniqueViolation(error: { code?: string } | null | undefined): boolean {
+  return error?.code === '23505';
+}
+
+async function generateAffiliateSlugs(baseLabel: string, count: number): Promise<string[]> {
+  const results = await Promise.all(
+    Array.from({ length: count }, (_, index) =>
+      supabase.rpc('generate_tracking_slug', {
+        base_text: `${baseLabel} ${index + 1}`,
+      })
+    )
+  );
+
+  const slugs: string[] = [];
+  for (const result of results) {
+    if (result.error) throw result.error;
+    if (typeof result.data !== 'string' || !result.data) {
+      throw new Error('Slug generation failed. Please try again.');
+    }
+    slugs.push(result.data);
+  }
+
+  if (new Set(slugs).size !== slugs.length) {
+    throw new Error('Could not generate unique slugs. Please try again.');
+  }
+
+  return slugs;
+}
+
 function nullCollabColumnsForNonCollab(): Record<string, null> {
   return {
     collab_sales_scope: null,
@@ -80,8 +126,11 @@ export function CreateTrackingLinkModal({
   const [slug, setSlug] = useState('');
   const [isGeneratingSlug, setIsGeneratingSlug] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [createdLink, setCreatedLink] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [linkCountInput, setLinkCountInput] = useState('1');
+  const [createdLinks, setCreatedLinks] = useState<string[]>([]);
+  const [copiedIndexes, setCopiedIndexes] = useState<number[]>([]);
+  const [copiedAll, setCopiedAll] = useState(false);
+  const slugRequestSeq = useRef(0);
   const [collabSalesScope, setCollabSalesScope] = useState<'attributed' | 'all_for_resource'>('attributed');
   const [collabPartnerRole, setCollabPartnerRole] = useState<'viewer' | 'editor'>('viewer');
   const [collabCanViewDetails, setCollabCanViewDetails] = useState(false);
@@ -117,15 +166,49 @@ export function CreateTrackingLinkModal({
   // Fetch connected orgs for affiliate selection
   const { data: connectedOrgs = [] } = useConnectedOrgs(currentOrg?.id);
 
-  // Generate slug from label when label changes (create only; edit keeps fixed slug)
+  // Debounced slug preview. Ignore late responses so a slow reply cannot
+  // overwrite the slug for a newer label. Batches generate slugs at submit.
   useEffect(() => {
-    if (isEditMode) return;
-    if (label && label.trim()) {
-      generateSlugFromLabel(label);
-    } else {
-      setSlug('');
+    const requestId = ++slugRequestSeq.current;
+    if (isEditMode) {
+      setIsGeneratingSlug(false);
+      return;
     }
-  }, [label, isEditMode]);
+
+    const trimmed = label.trim();
+    const isBulkAffiliate =
+      pipelineType === 'affiliate' && clampLinkCount(linkCountInput) > 1;
+
+    if (!trimmed || isBulkAffiliate) {
+      if (!trimmed) setSlug('');
+      setIsGeneratingSlug(false);
+      return;
+    }
+
+    setIsGeneratingSlug(true);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const { data, error } = await supabase.rpc('generate_tracking_slug', {
+            base_text: trimmed,
+          });
+          if (requestId !== slugRequestSeq.current) return;
+          if (error) throw error;
+          if (data) setSlug(data);
+        } catch (err) {
+          if (requestId !== slugRequestSeq.current) return;
+          console.error('Error generating slug:', err);
+          setSlug(toSlugFragment(trimmed));
+        } finally {
+          if (requestId === slugRequestSeq.current) setIsGeneratingSlug(false);
+        }
+      })();
+    }, 300);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [label, isEditMode, pipelineType, linkCountInput]);
 
   // Load existing link for edit
   useEffect(() => {
@@ -208,35 +291,11 @@ export function CreateTrackingLinkModal({
     };
   }, [open, editingTrackingLinkId, currentOrg?.id, onOpenChange]);
 
-  const generateSlugFromLabel = async (baseText: string) => {
-    if (!baseText) return;
-    
-    setIsGeneratingSlug(true);
-    try {
-      // Call RPC function to generate unique slug
-      const { data, error } = await supabase.rpc('generate_tracking_slug', {
-        base_text: baseText,
-      });
-
-      if (error) throw error;
-      if (data) {
-        setSlug(data);
-      }
-    } catch (err) {
-      console.error('Error generating slug:', err);
-      // Fallback: simple slug generation
-      const simpleSlug = baseText
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '');
-      setSlug(simpleSlug || 'link');
-    } finally {
-      setIsGeneratingSlug(false);
-    }
-  };
-
   const handlePipelineTypeChange = (type: PipelineType) => {
     setPipelineType(type);
+    if (type !== 'affiliate') {
+      setLinkCountInput('1');
+    }
     if (type !== 'affiliate' && type !== 'collab') {
       setAffiliateOrgId(undefined);
       setCommissionRate('');
@@ -376,7 +435,10 @@ export function CreateTrackingLinkModal({
       return;
     }
 
-    if (!isEditMode && !slug) {
+    const quantity =
+      !isEditMode && pipelineType === 'affiliate' ? clampLinkCount(linkCountInput) : 1;
+
+    if (!isEditMode && quantity === 1 && !slug) {
       toast({
         title: 'Error',
         description: 'Slug generation failed. Please try again.',
@@ -504,6 +566,107 @@ export function CreateTrackingLinkModal({
         return;
       }
 
+      // ----- Bulk affiliate links (same partner, destination, and terms) -----
+      if (pipelineType === 'affiliate' && quantity > 1) {
+        const trimmedLabel = label.trim();
+        const collabColumns = buildCollabColumnsForTrackingLink(partnerFieldValues, {
+          destinationType: finalDestinationType,
+          hasEvent: finalDestinationType === 'event' && !!selectedEventId,
+          hasProduct: finalDestinationType === 'product' && !!selectedProductId,
+        });
+
+        const makeRows = (slugList: string[]) =>
+          slugList.map((rowSlug, index) => {
+            const row: Record<string, unknown> = {
+              slug: rowSlug,
+              label: `${trimmedLabel} ${index + 1}`,
+              destination_url: destinationUrl,
+              destination_type: finalDestinationType,
+              host_org_id: currentOrg.id,
+              type: 'affiliate',
+              status: 'pending',
+              affiliate_org_id: affiliateOrgId,
+              commission_rate: parseFloat(commissionRate) / 100,
+              commission_basis: commissionBasis,
+              start_date: startDate,
+              end_date: endDate,
+              ...collabColumns,
+            };
+            if (finalDestinationType === 'event' && selectedEventId) {
+              row.event_id = selectedEventId;
+            } else if (finalDestinationType === 'product' && selectedProductId) {
+              row.product_id = selectedProductId;
+            }
+            return row;
+          });
+
+        let slugs = await generateAffiliateSlugs(trimmedLabel, quantity);
+        let insertResult = await (supabase.from('tracking_links' as any) as any)
+          .insert(makeRows(slugs))
+          .select('id, slug');
+
+        if (isUniqueViolation(insertResult.error)) {
+          slugs = await generateAffiliateSlugs(trimmedLabel, quantity);
+          insertResult = await (supabase.from('tracking_links' as any) as any)
+            .insert(makeRows(slugs))
+            .select('id, slug');
+        }
+
+        if (insertResult.error) throw insertResult.error;
+
+        const createdRows = (insertResult.data ?? []) as { id: string; slug: string }[];
+        const rowsBySlug = new Map(createdRows.map((row) => [row.slug, row]));
+        const orderedRows = slugs.map((rowSlug) => rowsBySlug.get(rowSlug));
+        if (createdRows.length !== quantity || orderedRows.some((row) => !row)) {
+          if (createdRows.length > 0) {
+            const { error: deleteError } = await (supabase.from('tracking_links' as any) as any)
+              .delete()
+              .in(
+                'id',
+                createdRows.map((row) => row.id)
+              )
+              .eq('host_org_id', currentOrg.id);
+            if (deleteError) {
+              console.error('Failed to roll back tracking links:', deleteError);
+            }
+          }
+          throw new Error('Failed to create tracking links');
+        }
+
+        const { error: requestError } = await (supabase.from('affiliate_requests' as any) as any)
+          .insert(
+            orderedRows.map((row) => ({
+              tracking_link_id: row!.id,
+              host_org_id: currentOrg.id,
+              affiliate_org_id: affiliateOrgId,
+              status: 'pending',
+            }))
+          );
+
+        if (requestError) {
+          console.error('Error creating affiliate requests:', requestError);
+          const { error: deleteError } = await (supabase.from('tracking_links' as any) as any)
+            .delete()
+            .in(
+              'id',
+              orderedRows.map((row) => row!.id)
+            )
+            .eq('host_org_id', currentOrg.id);
+          if (deleteError) {
+            console.error('Failed to roll back tracking links:', deleteError);
+          }
+          throw new Error(requestError.message || 'Failed to send partner requests');
+        }
+
+        setCreatedLinks(orderedRows.map((row) => `${window.location.origin}/r/${row!.slug}`));
+        toast({
+          title: 'Requests Sent',
+          description: `${quantity} partner requests sent! The partner will be notified.`,
+        });
+        onSuccess?.();
+        return;
+      }
+
       // ----- Create (slug must be unique) -----
       const { data: existing, error: slugLookupError } = await (supabase.from('tracking_links' as any) as any)
         .select('id')
@@ -588,7 +751,7 @@ export function CreateTrackingLinkModal({
 
       // Build full tracking link URL
       const trackingLinkUrl = `${window.location.origin}/r/${data.slug}`;
-      setCreatedLink(trackingLinkUrl);
+      setCreatedLinks([trackingLinkUrl]);
 
       toast({
         title: pipelineType === 'affiliate' || pipelineType === 'collab' ? 'Request Sent' : 'Success',
@@ -637,24 +800,45 @@ export function CreateTrackingLinkModal({
     setCollabAllowScanTab(true);
     setCollabShowOnPartnerPublicProfile(true);
     setSlug('');
-    setCreatedLink(null);
-    setCopied(false);
+    setLinkCountInput('1');
+    setCreatedLinks([]);
+    setCopiedIndexes([]);
+    setCopiedAll(false);
     setLoadingEdit(false);
     setLinkStatus('active');
     onOpenChange(false);
   };
 
-  const handleCopyLink = async () => {
-    if (!createdLink) return;
-    
+  const handleCopyLink = async (index: number) => {
+    const url = createdLinks[index];
+    if (!url) return;
+
     try {
-      await navigator.clipboard.writeText(createdLink);
-      setCopied(true);
+      await navigator.clipboard.writeText(url);
+      setCopiedIndexes((prev) => (prev.includes(index) ? prev : [...prev, index]));
       toast({
         title: 'Copied!',
         description: 'Tracking link copied to clipboard',
       });
-      setTimeout(() => setCopied(false), 2000);
+      setTimeout(() => {
+        setCopiedIndexes((prev) => prev.filter((copiedIndex) => copiedIndex !== index));
+      }, 2000);
+    } catch (err) {
+      console.error('Failed to copy:', err);
+    }
+  };
+
+  const handleCopyAllLinks = async () => {
+    if (createdLinks.length === 0) return;
+
+    try {
+      await navigator.clipboard.writeText(createdLinks.join('\n'));
+      setCopiedAll(true);
+      toast({
+        title: 'Copied!',
+        description: `${createdLinks.length} tracking links copied to clipboard`,
+      });
+      setTimeout(() => setCopiedAll(false), 2000);
     } catch (err) {
       console.error('Failed to copy:', err);
     }
@@ -662,6 +846,10 @@ export function CreateTrackingLinkModal({
 
   const destinationUrl = getDestinationUrl();
   const previewUrl = slug ? `https://www.growbrohk.com/r/${slug}` : '';
+  const affiliateQuantity =
+    pipelineType === 'affiliate' && !isEditMode ? clampLinkCount(linkCountInput) : 1;
+  const trimmedLabel = label.trim();
+  const showBulkPreview = affiliateQuantity > 1 && !!trimmedLabel;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -681,27 +869,41 @@ export function CreateTrackingLinkModal({
               <div className="flex justify-center py-12">
                 <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
               </div>
-            ) : createdLink ? (
+            ) : createdLinks.length > 0 ? (
               <div className="space-y-4">
-                <div className="rounded-lg border p-4 bg-muted/50">
-                  <Label className="text-xs text-muted-foreground mb-2 block">Your tracking link</Label>
-                  <div className="flex items-center gap-2">
-                    <code className="flex-1 text-sm font-mono break-all">{createdLink}</code>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={handleCopyLink}
-                      className="flex-shrink-0"
-                    >
-                      {copied ? (
-                        <Check className="h-4 w-4" />
-                      ) : (
-                        <Copy className="h-4 w-4" />
-                      )}
-                    </Button>
-                  </div>
+                <div className="rounded-lg border p-4 bg-muted/50 space-y-3">
+                  <Label className="text-xs text-muted-foreground block">
+                    {createdLinks.length === 1 ? 'Your tracking link' : 'Your tracking links'}
+                  </Label>
+                  {createdLinks.map((url, index) => (
+                    <div key={url} className="flex items-center gap-2">
+                      <code className="flex-1 text-sm font-mono break-all">{url}</code>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => handleCopyLink(index)}
+                        className="flex-shrink-0"
+                      >
+                        {copiedIndexes.includes(index) ? (
+                          <Check className="h-4 w-4" />
+                        ) : (
+                          <Copy className="h-4 w-4" />
+                        )}
+                      </Button>
+                    </div>
+                  ))}
                 </div>
+                {createdLinks.length > 1 && (
+                  <Button type="button" variant="outline" onClick={handleCopyAllLinks} className="w-full">
+                    {copiedAll ? (
+                      <Check className="mr-2 h-4 w-4" />
+                    ) : (
+                      <Copy className="mr-2 h-4 w-4" />
+                    )}
+                    Copy all
+                  </Button>
+                )}
                 <Button onClick={handleClose} className="w-full">
                   Done
                 </Button>
@@ -751,23 +953,62 @@ export function CreateTrackingLinkModal({
                   </Select>
                 </div>
               )}
-              {slug && (pipelineType === 'tracking' || pipelineType === 'affiliate' || pipelineType === 'collab') && (
+              {showBulkPreview ? (
                 <div className="space-y-1 pt-1">
                   <p className="text-xs text-muted-foreground">
-                    Slug: <code className="font-mono">{slug}</code>
+                    Slugs:{' '}
+                    <code className="font-mono">{toSlugFragment(`${trimmedLabel} 1`)}</code>
+                    {' … '}
+                    <code className="font-mono">
+                      {toSlugFragment(`${trimmedLabel} ${affiliateQuantity}`)}
+                    </code>
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    Affiliate link: <code className="font-mono">{previewUrl}</code>
+                    Labels will be saved as{' '}
+                    <code className="font-mono">{trimmedLabel} 1</code>
+                    {affiliateQuantity > 2 ? ', ' : ' and '}
+                    <code className="font-mono">{trimmedLabel} 2</code>
+                    {affiliateQuantity > 2 ? ', …' : '.'}
                   </p>
-                  {isGeneratingSlug && (
-                    <div className="flex items-center gap-1 text-xs text-muted-foreground">
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                      <span>Generating slug...</span>
-                    </div>
-                  )}
                 </div>
+              ) : (
+                slug && (pipelineType === 'tracking' || pipelineType === 'affiliate' || pipelineType === 'collab') && (
+                  <div className="space-y-1 pt-1">
+                    <p className="text-xs text-muted-foreground">
+                      Slug: <code className="font-mono">{slug}</code>
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      Affiliate link: <code className="font-mono">{previewUrl}</code>
+                    </p>
+                    {isGeneratingSlug && (
+                      <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <span>Generating slug...</span>
+                      </div>
+                    )}
+                  </div>
+                )
               )}
             </div>
+
+            {pipelineType === 'affiliate' && !isEditMode && (
+              <div className="space-y-2">
+                <Label htmlFor="link-count">Number of links</Label>
+                <Input
+                  id="link-count"
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={MAX_AFFILIATE_LINKS}
+                  value={linkCountInput}
+                  onChange={(e) => setLinkCountInput(e.target.value)}
+                  onBlur={() => setLinkCountInput(String(clampLinkCount(linkCountInput)))}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Up to {MAX_AFFILIATE_LINKS} links for the same partner organization.
+                </p>
+              </div>
+            )}
 
             {/* Destination Type */}
             <div className="space-y-2">
@@ -894,7 +1135,7 @@ export function CreateTrackingLinkModal({
                   isSubmitting ||
                   (isEditMode && loadingEdit) ||
                   !label.trim() ||
-                  (!isEditMode && !slug) ||
+                  (!isEditMode && affiliateQuantity === 1 && !slug) ||
                   !destinationUrl || 
                   ( (pipelineType === 'affiliate' || pipelineType === 'collab') && (!affiliateOrgId || !commissionRate || !startDate || !endDate)) ||
                   pipelineType === 'consignment'
@@ -912,6 +1153,8 @@ export function CreateTrackingLinkModal({
                   </>
                 ) : isEditMode ? (
                   'Save changes'
+                ) : pipelineType === 'affiliate' && affiliateQuantity > 1 ? (
+                  `Send ${affiliateQuantity} partner requests`
                 ) : (
                   pipelineType === 'affiliate' || pipelineType === 'collab' ? 'Send collab / partner request' : 'Create Link'
                 )}
