@@ -250,6 +250,49 @@ export function getTicketTypeSelectedSlots(
   return [];
 }
 
+/**
+ * Instant when sales for this ticket close: the chosen session's start,
+ * a single-session ticket's own start, or the earliest start for all-access.
+ * A pick-one ticket with no session chosen stays open so later sessions are
+ * not closed by an earlier one. Door check-in still uses getValidEndTimestamp.
+ */
+export function getSalesCloseTimestamp(
+  event: EventTimeSlotFields,
+  ticketType: TicketTypeSlotFields,
+  slotKey?: TimeSlotKey | string | null
+): number {
+  const slots = getConfiguredTimeSlots(event);
+  const startOf = (key: TimeSlotKey): number | null => {
+    const slot = slots.find((s) => s.key === key);
+    return slot ? new Date(slot.startAt).getTime() : null;
+  };
+  const earliestStart = slots.length > 0
+    ? Math.min(...slots.map((slot) => new Date(slot.startAt).getTime()))
+    : new Date(event.start_at).getTime();
+
+  if (isAllAccessValidForDays(ticketType.valid_for_days)) {
+    return earliestStart;
+  }
+
+  if (isTimeSlotKey(slotKey)) {
+    const chosen = startOf(slotKey);
+    if (chosen != null) return chosen;
+  }
+
+  const selected = getTicketTypeSelectedSlots(ticketType);
+  if (selected.length === 1) {
+    const own = startOf(selected[0]);
+    if (own != null) return own;
+    if (selected[0] === 'day_1') return new Date(event.start_at).getTime();
+  }
+
+  if (selected.length > 1 || ticketType.valid_for_days === 'each') {
+    return Number.POSITIVE_INFINITY;
+  }
+
+  return new Date(event.start_at).getTime();
+}
+
 export function ticketTypeUsesPickOneSlots(ticketType: TicketTypeSlotFields): boolean {
   if (isAllAccessValidForDays(ticketType.valid_for_days)) return false;
   return getTicketTypeSelectedSlots(ticketType).length > 0

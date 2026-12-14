@@ -20,9 +20,9 @@ import {
   formatEventTimeSlotsList,
   formatSlotRange,
   getConfiguredTimeSlots,
+  getSalesCloseTimestamp,
   getSlotRemainingForTicketType,
   getSlotStartAt,
-  getValidEndTimestamp,
   getValidForSlotsLabel,
   hasMultipleTimeSlots,
   isAllAccessValidForDays,
@@ -35,6 +35,12 @@ import {
   saveBookingDraft,
 } from '@/lib/types/booking';
 import { useServerNow } from '@/hooks/use-server-now';
+
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+
+function sessionSalesHaveClosed(startAt: string, nowMs: number): boolean {
+  return nowMs > new Date(startAt).getTime() + FIVE_MINUTES_MS;
+}
 
 interface Org {
   id: string;
@@ -92,6 +98,24 @@ export default function PublicEventForm({
     ticketPanelRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [selectedTimeSlot]);
 
+  // Drop a session the buyer already opened once its sales close, and clear
+  // the tickets they had picked for it. Later sessions stay selectable.
+  useEffect(() => {
+    if (!selectedTimeSlot) return;
+    const slot = configuredTimeSlots.find((s) => s.key === selectedTimeSlot);
+    if (!slot || !sessionSalesHaveClosed(slot.startAt, nowMs)) return;
+    setSelectedTimeSlot(null);
+    setSelections((prev) => {
+      const updated = { ...prev };
+      ticketTypes.forEach((tt) => {
+        if (!isAllAccessValidForDays(tt.valid_for_days)) {
+          updated[tt.id] = 0;
+        }
+      });
+      return updated;
+    });
+  }, [selectedTimeSlot, nowMs, configuredTimeSlots, ticketTypes]);
+
   const getEffectiveRemaining = useCallback((
     tt: TicketType,
     variant: TicketTypeAccessVariant | null,
@@ -136,9 +160,13 @@ export default function PublicEventForm({
   }, [ticketTypes, initialSelections]);
 
   // Check if a ticket type is available for purchase.
-  // Start is exact against the database clock. A 5-minute grace applies only after
-  // the sales end and the event end, so a slightly fast clock cannot open sales early.
-  const isTicketAvailable = useCallback((tt: TicketType): { available: boolean; reason?: string } => {
+  // Sales close 5 minutes after the relevant session starts. A pick-one ticket
+  // uses the session being bought, so a later session stays on sale after an
+  // earlier one has started. Scheduled windows are an extra limit on top.
+  const isTicketAvailable = useCallback((
+    tt: TicketType,
+    slotKey?: TimeSlotKey | null
+  ): { available: boolean; reason?: string } => {
     if (!event) return { available: false, reason: 'Event not found' };
 
     // Layer 1: Manual admin-controlled toggle: if is_active is false, ticket is not available
@@ -147,44 +175,36 @@ export default function PublicEventForm({
     }
 
     const nowTime = nowMs;
-    
+    const resolvedSlot = slotKey ?? (
+      isAllAccessValidForDays(tt.valid_for_days) ? null : selectedTimeSlot
+    );
+    const salesCloseAt = getSalesCloseTimestamp(event, tt, resolvedSlot);
+    if (nowTime > salesCloseAt + FIVE_MINUTES_MS) {
+      return { available: false, reason: 'Event ended' };
+    }
+
     // Parse UTC date strings correctly - ensure they're parsed as UTC
-    // Handle both ISO strings and ensure proper UTC parsing
     const parseUTCDate = (dateString: string): Date => {
-      // If it's already a valid ISO string, new Date() will parse it correctly
-      // But ensure we're comparing UTC to UTC
       const date = new Date(dateString);
-      // Validate the date was parsed correctly
       if (isNaN(date.getTime())) {
         console.error('[PublicEventForm] Invalid date string:', dateString);
-        return new Date(0); // Return epoch as fallback
+        return new Date(0);
       }
       return date;
     };
-
-    const ticketValidEndTime = getValidEndTimestamp(event, tt.valid_for_days);
-
-    // Hard cutoff: if event has ended (with 5-minute safety margin), ticket is unavailable
-    const FIVE_MINUTES_MS = 5 * 60 * 1000;
-    if (nowTime > (ticketValidEndTime + FIVE_MINUTES_MS)) {
-      return { available: false, reason: 'Event ended' };
-    }
 
     // Layer 2: Time-based availability rules
     // Ensure availability_mode defaults to 'always' if null/undefined
     const availabilityMode = tt.availability_mode || 'always';
     
     if (availabilityMode === 'always') {
-      // Always available (until event ends, which is already checked above)
       return { available: true };
     }
     
     if (availabilityMode === 'scheduled') {
-      // Check if we're within the scheduled availability window
       const availableStartAt = tt.available_start_at ? parseUTCDate(tt.available_start_at) : null;
       const availableEndAt = tt.available_end_at ? parseUTCDate(tt.available_end_at) : null;
       
-      // If scheduled but no times set, treat as unavailable (validation should prevent this)
       if (!availableStartAt && !availableEndAt) {
         return { available: false, reason: 'Sales not scheduled' };
       }
@@ -194,14 +214,7 @@ export default function PublicEventForm({
         return { available: false, reason: 'Sales not started' };
       }
       
-      // Check end time: effective end = min(available_end_at, ticket's valid window end)
-      const effectiveEndAt = availableEndAt 
-        ? (availableEndAt.getTime() < ticketValidEndTime ? availableEndAt : new Date(ticketValidEndTime))
-        : new Date(ticketValidEndTime);
-      const effectiveEndTimeVal = effectiveEndAt.getTime();
-      
-      // Add safety margin: if we're within 5 minutes after end, still allow
-      if (nowTime > (effectiveEndTimeVal + FIVE_MINUTES_MS)) {
+      if (availableEndAt && nowTime > (availableEndAt.getTime() + FIVE_MINUTES_MS)) {
         return { available: false, reason: 'Sales closed' };
       }
       
@@ -210,7 +223,7 @@ export default function PublicEventForm({
 
     // Fallback: if unknown mode, treat as unavailable
     return { available: false, reason: 'Unknown availability mode' };
-  }, [event, nowMs]);
+  }, [event, nowMs, selectedTimeSlot]);
 
   // Resolve matching variant and effective price for a ticket type
   const resolveVariantAndPrice = useCallback((tt: TicketType): { variant: TicketTypeAccessVariant | null; effectivePrice: number; discountPercent: number | null } | null => {
@@ -388,6 +401,8 @@ export default function PublicEventForm({
   // Keep the latest copy in a ref so the minute reset below is not restarted each tick.
   const isTicketAvailableRef = useRef(isTicketAvailable);
   isTicketAvailableRef.current = isTicketAvailable;
+  const selectedTimeSlotRef = useRef(selectedTimeSlot);
+  selectedTimeSlotRef.current = selectedTimeSlot;
 
   // Only reset unavailable tickets periodically - do NOT reset on dependency changes
   // This effect sets up a periodic check but does NOT run immediately
@@ -416,7 +431,10 @@ export default function PublicEventForm({
           // Only check availability for visible tickets
           // Only reset if ticket was previously selected (> 0) and NOW becomes unavailable
           if (isVisible) {
-            const availability = isTicketAvailableRef.current(tt);
+            const slotForTicket = isAllAccessValidForDays(tt.valid_for_days)
+              ? null
+              : selectedTimeSlotRef.current;
+            const availability = isTicketAvailableRef.current(tt, slotForTicket);
             const currentQty = prev[tt.id] || 0;
             // Only reset if ticket was selected and is now unavailable
             // Double-check: ensure availability_mode exists or defaults correctly
@@ -455,7 +473,10 @@ export default function PublicEventForm({
       return;
     }
 
-    const availability = isTicketAvailable(ticketType);
+    const availability = isTicketAvailable(
+      ticketType,
+      isAllAccessValidForDays(ticketType.valid_for_days) ? null : selectedTimeSlot
+    );
     if (!availability.available) {
       console.log(`[PublicEventForm] Cannot select quantity - ticket unavailable: ${availability.reason}`);
       // Don't allow selection if ticket is unavailable
@@ -484,7 +505,10 @@ export default function PublicEventForm({
 
   const hasSelections = () => {
     return ticketsForDisplay.some(({ tt }) => {
-      const availability = isTicketAvailable(tt);
+      const availability = isTicketAvailable(
+        tt,
+        isAllAccessValidForDays(tt.valid_for_days) ? null : selectedTimeSlot
+      );
       return availability.available && (selections[tt.id] || 0) > 0;
     });
   };
@@ -499,7 +523,7 @@ export default function PublicEventForm({
     options?: { slotKey?: TimeSlotKey | null; hideDateTime?: boolean }
   ) => {
     const slotKey = options?.slotKey ?? null;
-    const availability = isTicketAvailable(tt);
+    const availability = isTicketAvailable(tt, slotKey);
     const isUnavailable = !availability.available;
     const showDiscount = discountPercent != null && discountPercent > 0;
     const remainingCount = getEffectiveRemaining(tt, variant, slotKey ?? selectedTimeSlot);
@@ -763,6 +787,7 @@ export default function PublicEventForm({
                     <div className="grid grid-cols-1 gap-2">
                       {configuredTimeSlots.map((slot) => {
                         const isSelected = selectedTimeSlot === slot.key;
+                        const salesClosed = sessionSalesHaveClosed(slot.startAt, nowMs);
                         const slotAvailability = visibleTicketTypesWithPrice.reduce((sum, { tt, variant }) => {
                           if (!ticketTypeAppliesToSlot(tt.valid_for_days, slot.key, tt.valid_for_slots)) return sum;
                           const remaining = getEffectiveRemaining(tt, variant, slot.key);
@@ -773,22 +798,32 @@ export default function PublicEventForm({
                             <button
                               type="button"
                               aria-expanded={isSelected}
+                              aria-disabled={salesClosed}
+                              disabled={salesClosed}
                               onClick={() => handleSelectTimeSlot(slot.key)}
                               className={`w-full text-left border rounded-lg p-3 transition-colors ${
-                                isSelected ? 'ring-2 ring-[#0E7A3A] bg-[#0E7A3A]/5' : 'hover:bg-muted/50'
+                                salesClosed
+                                  ? 'opacity-60 cursor-not-allowed'
+                                  : isSelected
+                                    ? 'ring-2 ring-[#0E7A3A] bg-[#0E7A3A]/5'
+                                    : 'hover:bg-muted/50'
                               }`}
                               style={{ borderColor: 'rgba(14,122,58,0.14)' }}
                             >
                               <span className="text-sm font-medium" style={{ color: '#0F1F17' }}>
                                 {slot.slotNumber}. {formatSlotRange(slot.startAt, slot.endAt)}
                               </span>
-                              {slotAvailability > 0 && (
+                              {salesClosed ? (
+                                <span className="block text-xs text-red-600 mt-0.5">
+                                  Sales closed
+                                </span>
+                              ) : slotAvailability > 0 ? (
                                 <span className="block text-xs text-muted-foreground mt-0.5">
                                   Tickets available
                                 </span>
-                              )}
+                              ) : null}
                             </button>
-                            {isSelected && (
+                            {isSelected && !salesClosed && (
                               <div
                                 ref={ticketPanelRef}
                                 className="space-y-3 pl-3 border-l-2"
